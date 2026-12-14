@@ -1,68 +1,74 @@
-# gemma-4-developer-agent
+# gemma4-developer-agent
 
-Companion repository for a set of experiments on **repository-level coding agents** built on the
-Kaggle *Gemma 4 Developer Agent* competition harness (`swegemma` + the official `sample_submission`
-agent loop). It contains notes and scripts-level findings only; competition data, hidden test
-patches, model weights, and the paper manuscript are **not** included.
+[![Offline checks](https://github.com/taruki11/gemma4-developer-agent/actions/workflows/offline-checks.yml/badge.svg)](https://github.com/taruki11/gemma4-developer-agent/actions/workflows/offline-checks.yml)
 
-## What this project studies
+**Tool-feedback diagnostics, resilient tool-call parsing, and paired regression-gated evaluation utilities for repository-level coding agents.**
 
-We take the official repository-level coding agent (shell, `read_file`, `edit_file`,
-`write_file`, `get_status`, `submit_patch`) and ask two questions:
+This repository accompanies our engineering experiments on repository-level coding agents built on the public Kaggle *Gemma 4 Developer Agent* harness (`swegemma`). It provides a zero-dependency Python toolkit and an honest measurement protocol (`docs/MEASUREMENT.md`). Competition task data, hidden tests, model weights, and unpublished manuscripts are intentionally excluded.
 
-1. **Does narrow synthetic-repair SFT change what the agent solves?** We fine-tuned a
-   repository-level coding agent on a deliberately narrow corpus of single-function repair
-   windows (94 windows from 6 small Python libraries, 84 flips of comparison operators, and 10
-   integer off-by-one bugs). Training succeeded (188/188 optimizer steps, loss 0.797 → 8.8e-5,
-   57.4 MB rank-8 LoRA), and the adapter changed measured behaviour, but it did not add resolves.
-   On two disjoint 20-task samples of real repository issues the frozen baseline solved 6 and 6,
-   while the adapter solved 3 and 2 (no newly solved task in either sample). The adapter made
-   `edit_file` its first tool call in 16/20 and 18/20 tasks where the baseline makes none, and
-   read far fewer files; rejected identical-string edits became the dominant failure mode.
-2. **Can tool-feedback wording and inference-time scaling move the metric?** A rejection text that
-   reports the repetition, whether the target appears verbatim, and whether escaping is suspect —
-   wording only, no file text — raised accepted edits from 6 to 26 (4.3x) and the edit landing
-   rate from 2.1% to 10.7%, but left resolved tasks at 2/20. Scaling the LoRA B matrices
-   (lambda = 0.25 / 0.5 / 0.75 / 1) gave no separable gain either.
+---
 
-The negative result is reported as a negative result: small models (and small-perturbation SFT)
-can be made to behave differently and to recover more often from tool errors without converting
-that into solved repository issues.
+## Core Observation
 
-## Engineering notes
+In controlled 20-task coding-agent comparisons under a fixed budget, replacing opaque `edit_file` rejections with structured, file-leak-free feedback (reporting repeated attempts, verbatim match counts, and suspected escaping issues—without leaking file contents) increased accepted edits from **6 to 26** (4.3×; edit landing rate **2.1% → 10.7%**), yet task-level resolves remained **2/20**.
 
-- **Client compatibility layer.** The `transformers serve` endpoint returns Gemma-style
-  `<tool_call>call:name{args}</tool_call>` text. A small HTTP proxy (kept in our private working
-  tree) is needed to turn text-form calls, JSON fences, bare JSON, shell fences and tool-name
-  aliases into the real `tool_calls` structure that the ADK-based harness consumes, and to
-  normalise ADK's aggregated `role="tool_responses"` messages into per-call `role="tool"`
-  messages. Without it the tool loop silently does nothing on many prompts.
-- **Malformed tool arguments are a first-class failure mode.** Gemma 4 E4B occasionally emits
-  native tool-call arguments that are not valid JSON (`<|"|>` string delimiters, unquoted keys,
-  truncated multi-line edits). The server's parser then raises `JSONDecodeError`, returns HTTP
-  500, and the agent session burns its budget. We measured this on captured failing bodies and
-  tested a schema-level mitigation (`allow_non_json` plus a bounded `response_schema` catch-all
-  that degrades the argument to a truncated raw string) entirely on CPU before any GPU run.
-- **Long-context attention memory.** On 47.98 GiB of usable VRAM, eager attention over growing
-  agent transcripts caused intermittent HIP out-of-memory 500s on long Rich tasks; `sdpa` brought
-  peak usage from ~47 GiB down to ~30 GiB and let long sessions finish.
-- All non-official deviations from the harness are documented per run in our private working
-  tree; the public Kaggle writeup describes the measured results.
+Improving intermediate tool hygiene does not automatically convert into solved repository issues. That gap motivates decoupling three pieces of coding-agent infrastructure:
 
-## Links
+```text
+Model Output ──► Resilient Tool Parser ──► Leak-Free Edit Feedback ──► Paired Regression Gate
+                 (Gemma <|"|> & fallback)  (repeat / escape / match)   (ACCEPT / ROLLBACK / HOLD)
+```
 
-- Kaggle writeup: *Opening by Editing* — Gemma 4 Developer Agent hackathon paper track
-  (writeup page becomes public with the competition results).
-- Competition: https://www.kaggle.com/competitions/gemma-4-developer-agent
+---
 
-## Reproduction
+## What Is Included (`gemma4_agent_kit`)
 
-The experiments depend on the competition's private task data, hidden tests, and the
-Gemma 4 model served through vLLM/transformers; these are not redistributable. This repository
-therefore documents the method, the failure modes, and the measurement protocol rather than
-shipping a runnable end-to-end pipeline.
+Pure Python standard library (`>=3.11`), zero third-party runtime dependencies:
 
-## License
+- **`gemma4_agent_kit.tool_parser`**: Parses Gemma-style `<tool_call>call:name{...}</tool_call>` payloads (including `<|"|>` string delimiters and unquoted keys) and fenced JSON blocks, safely degrading truncated multi-line edit payloads to a bounded `raw_arguments` fallback instead of crashing the serving loop with HTTP 500 `JSONDecodeError`.
+- **`gemma4_agent_kit.feedback`**: Diagnoses rejected `edit_file` calls (`identical_target_replacement`, `repeated_target_not_found`, `ambiguous_match`, suspected escaping artifacts, whitespace mismatches) without echoing source-file contents.
+- **`gemma4_agent_kit.eval_gate`**: Compares a baseline arm against a candidate update over identical task IDs under a fixed budget, computing paired gained/lost counts, exact two-sided McNemar $p$-values, and edit landing rates, returning an explicit **`ACCEPT`**, **`ROLLBACK`**, or **`HOLD_INSUFFICIENT_EVIDENCE`** verdict.
+- **`docs/MEASUREMENT.md`**: Summary of the paired evaluation protocol (separate agent/scoring phases, baseline-fail / gold-pass controls, split hygiene, and honest negative-result reporting).
 
-Notes and code snippets in this repository are released for reading only; no license is granted
-for the competition data or model weights, which remain under their own terms.
+---
+
+## Quickstart (30 Seconds, Offline)
+
+```bash
+pip install .
+python -m gemma4_agent_kit.demo
+python -m unittest discover -s tests -v
+```
+
+`python -m gemma4_agent_kit.demo` runs deterministic offline scenarios on synthetic fixtures covering delimiter normalization, truncated-payload degradation, leak-free edit diagnostics, and regression-gated rollback decisions.
+
+---
+
+## Engineering Notes from GPU Runs
+
+- **Malformed tool arguments are a first-class failure mode.** Small models occasionally emit non-JSON tool arguments (`<|"|>` delimiters, unquoted keys, or truncated multi-line edits). Catching and degrading malformed payloads at the parser boundary avoids wasting session budgets on HTTP 500 server failures.
+- **Long-context attention memory.** Over growing multi-turn agent transcripts on 48 GiB VRAM hardware, switching from eager attention to `sdpa` reduced peak memory usage from ~47 GiB to ~30 GiB and prevented mid-session OOM failures.
+- **Narrow synthetic SFT vs. repository-level generalization.** Fine-tuning a small adapter on narrow single-function repair windows shifted behavior sharply (jumping straight to `edit_file` before reading context) without adding new repository-level resolves.
+
+---
+
+## Repository Layout
+
+```text
+├── .github/workflows/offline-checks.yml  # Cross-platform CI (Python 3.11 & 3.13)
+├── docs/MEASUREMENT.md                   # Paired evaluation & control protocol
+├── src/gemma4_agent_kit/
+│   ├── tool_parser.py                    # Gemma delimiter normalization + safe fallback
+│   ├── feedback.py                       # Leak-free edit_file rejection diagnostics
+│   ├── eval_gate.py                      # Paired McNemar + ACCEPT/ROLLBACK/HOLD gate
+│   └── demo.py                           # Deterministic offline CLI demo
+└── tests/                                # Standard-library unit tests
+```
+
+---
+
+## Scope & License
+
+- Open-source helper code in `src/` and `tests/` is licensed under the [MIT License](LICENSE).
+- Private competition tasks, hidden tests, model weights, and unpublished research drafts are not included in this repository.
+- Competition reference: <https://www.kaggle.com/competitions/gemma-4-developer-agent>
